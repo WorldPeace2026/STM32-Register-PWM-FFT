@@ -1,0 +1,10 @@
+﻿Objects/
+Listings/
+*.uvguix.*
+*.uvoptx
+*.Administrator
+*.bak
+*.o
+*.d
+*.crf
+*.axf
