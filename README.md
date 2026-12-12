@@ -1,72 +1,48 @@
-# ⚡ STM32-Register-PWM-FFT — 纯寄存器级信号发生、输入捕获与 256 点实时 FFT 频谱仪
+# ⚡ STM32-Register-PWM-FFT — 纯寄存器手写的信号发生、测量与实时频谱分析
 
-[![Language](https://img.shields.io/badge/Language-Embedded%20C99-00599C?style=flat-square&logo=c&logoColor=white)](https://github.com/WorldPeace2026/STM32-Register-PWM-FFT)
-[![MCU](https://img.shields.io/badge/MCU-STM32F103C8%20(Cortex--M3)-03234B?style=flat-square&logo=stmicroelectronics)](https://github.com/WorldPeace2026/STM32-Register-PWM-FFT)
-[![Firmware](https://img.shields.io/badge/Architecture-Bare--Metal%20Register%20Level%20(No%20HAL)-E05D44?style=flat-square)](https://github.com/WorldPeace2026/STM32-Register-PWM-FFT)
-[![DSP](https://img.shields.io/badge/DSP-256--pt%20Radix--2%20FFT%20%2B%20VOFA%2B-2EA44F?style=flat-square)](https://github.com/WorldPeace2026/STM32-Register-PWM-FFT)
+> 📂 **所属分类**：`【分类一：嵌入式固件与硬件电路】` · [⬅️ 返回作品集总导览目录](https://github.com/WorldPeace2026)
 
-本项目基于 **STM32F103C8T6（ARM Cortex-M3，72 MHz）** 采用 **纯底层寄存器直接编程（不依赖 HAL 库或标准外设库 API）**，在单颗 MCU 上完整闭环了 **多阶占空比 PWM 信号发生 → 双通道硬件输入捕获测频/测占空比 → 定时器 TRGO 硬件触发 ADC+DMA 等间隔同步采样 → 片上 256 点基-2 蝶形 FFT 频谱解算 → 串口 VOFA+ 实时频谱波形可视化**。
+**一句话说明白这是啥**：在一块普通的 `STM32F103` 核心板上，**完全不调用官方现成的 HAL 库函数，全部靠翻芯片手册直接操作底层寄存器**，自己发出不同占空比的方波、自己测出波形的频率和占空比，同时按固定间隔采集波形算出频谱，实时发给电脑画出频谱柱状图。
 
 ---
 
-## 🔄 信号链路架构图
+## 💡 为什么要做这个项目 & 我在里面的角色与作用
 
-```mermaid
-flowchart LR
-    CLK["8MHz HSE -> PLL x9<br/>SYSCLK = 72MHz"] --> TIM2["TIM2 CH1 (PA0)<br/>18Hz 7阶步进占空比 PWM"]
-    TIM2 -. "环回接入 PA6/PA7" .-> TIM3["TIM3 CH1/CH2<br/>双沿输入捕获测频/测占空比"]
-    TIM2 -. "环回接入 PA1" .-> ADC1["ADC1 IN1 + DMA1<br/>256点整块搬运"]
-    TIM4["TIM4 TRGO 硬件触发<br/>fs ≈ 5142.86 Hz"] --> ADC1
-    ADC1 --> FFT["纯 C 基-2 蝶形 FFT<br/>256点时域 -> 128频点幅值谱"]
-    FFT --> UART["USART1 (115200 8N1)<br/>VOFA+ FireWater 实时频谱"]
-```
+- **我的角色**：**独立开发**（从时钟初始化、四个定时器和串口/ADC/DMA 的寄存器配置，到 C 语言频谱算法全部手写并调通）。
+- **解决了什么麻烦（我起到的核心作用）**：
+  1. **摸透底层硬件是怎么转起来的**：平时调现成库函数很容易只知其然不知其所以然。这个项目里我直接配置寄存器把系统主频倍频到 `72MHz`，自己管引脚模式和中断标志，把单片机内部外设的真实配合逻辑彻底跑通了。
+  2. **采样间隔绝对均匀、还不占 CPU**：算频谱最怕采样忽快忽慢。我没用软件延时去读电压，而是让定时器硬件每隔固定时间自动触发一次 `ADC` 采样，再让 `DMA` 自动把采够的 `256` 个点搬进内存，整个采样过程 CPU 不用插手，腾出算力专心做频谱计算。
+  3. **一块板子自己发信号、自己测自己**：不用外接昂贵的信号发生器和示波器，只要拿两根杜邦线把板子的输出脚连回自己的测量脚和采样脚，连上电脑打开免费的 `VOFA+` 软件就能直观看到不同占空比方波的谐波频谱变化。
 
 ---
 
-## 🛠️ 硬件引脚与外设寄存器分配
+## ✨ 实现了哪些功能
 
-| 功能模块 | 引脚 | 片上外设与寄存器机制 | 关键参数 |
-| :--- | :--- | :--- | :--- |
-| **系统时钟树** | `OSC_IN/OUT` | `RCC_CR` / `RCC_CFGR` / `FLASH_ACR` | `8 MHz HSE` × `PLL 9` = **`72 MHz`**（2 Wait States） |
-| **PWM 信号源** | `PA0` | `TIM2_CH1` 输出比较 | 基频 `18 Hz`，占空比 `12.5% ~ 87.5%` 共 7 档每 `3 s` 自动切换 |
-| **频率/占空比测量** | `PA6` / `PA7` | `TIM3_CH1`（上升沿复位）+ `CH2`（下降沿间接捕获 `TI1`） | 硬件 PWM 输入模式直接解算实时频率 `IC_GetFreq()` 与占空比 `IC_GetDuty()` |
-| **等间隔触发采样** | `PA1` | `TIM4 TRGO` → `ADC1_IN1` → `DMA1_Channel1` | `PSC = 27, ARR = 499`（采样率约 `5142.86 Hz`），零 CPU 干预采集 `256` 点 |
-| **实时频谱输出** | `PA9` / `PA10` | `USART1` 帧流发送 | `115200 8N1`，输出 `VOFA+ FireWater` 协议 `fft:<f0>,<f1>,...,<f127>\n` |
+- **自动步进发波**：`PA0` 引脚输出方波，每隔 3 秒自动切换一档占空比（从 `12.5%` 到 `87.5%` 循环切换 7 档）。
+- **硬件实时测频与测占空比**：`PA6 / PA7` 引脚自动捕获上升沿和下降沿，直接算出当前输入信号的频率和占空比。
+- **实时频谱分析与电脑绘图**：`PA1` 引脚以约 `5143 Hz` 的速率每次采集 256 个电压点，在单片机上算出 128 根频谱幅值，通过串口发给电脑端 `VOFA+` 实时显示。
 
 ---
 
-## 📐 采样率与 FFT 频谱分辨率
-
-- **ADC 硬件触发采样频率**：
-  `fs = 72,000,000 / ((27 + 1) * (499 + 1)) ≈ 5142.86 Hz`
-- **FFT 点数与频率分辨率**：
-  `N = 256` 点基-2 原位蝶形运算（位反转重排 + 旋转因子蝶形迭代），单边有效幅值谱 `128` 频点，频率分辨率 `Δf = fs / N ≈ 20.09 Hz`。
-
----
-
-## 📂 工程目录结构
+## 📂 目录里都有啥
 
 ```text
-├── CMSIS/                    # Cortex-M3 内核头文件
-├── MDK-ARM/
-│   ├── startup_stm32f10x_md.s # 启动汇编与中断向量表
-│   └── PWM_FFT.uvprojx        # Keil MDK-ARM v5 工程文件
-└── User/
-    ├── stm32f103_regs.h       # 外设基地址与寄存器结构体位域映射定义
-    ├── system.c / system.h    # 寄存器级时钟树初始化 (72 MHz PLL)
-    ├── bsp_pwm.c / bsp_pwm.h  # TIM2 多阶步进占空比 PWM 驱动
-    ├── bsp_ic.c / bsp_ic.h    # TIM3 双沿硬件输入捕获驱动
-    ├── bsp_adc.c / bsp_adc.h  # TIM4 TRGO + ADC1 + DMA1 同步采样驱动
-    ├── fft.c / fft.h          # 纯 C 语言 256 点基-2 FFT 与幅值谱解算
-    ├── bsp_usart.c / .h       # USART1 寄存器驱动与 VOFA+ FireWater 封装
-    └── main.c                 # 主状态调度与闭环测试入口
+├── User/
+│   ├── stm32f103_regs.h     # 自己整理的外设寄存器地址映射头文件
+│   ├── system.c / delay.c   # 72MHz 时钟倍频与基础延时
+│   ├── bsp_pwm.c            # 控制定时器输出 7 档不同占空比的方波
+│   ├── bsp_ic.c             # 控制定时器同时捕获上升沿和下降沿，测出频率和占空比
+│   ├── bsp_adc.c            # 定时器硬件触发 ADC 采样 + DMA 自动搬运 256 个采样点
+│   ├── fft.c                # 纯 C 语言写的 256 点快速傅里叶变换（FFT）计算
+│   ├── bsp_usart.c          # 串口驱动，把算好的频谱按格式发给电脑 VOFA+ 软件
+│   └── main.c               # 主循环调度
+└── MDK-ARM/PWM_FFT.uvprojx  # Keil MDK 5 工程文件
 ```
 
 ---
 
-## 🚀 编译与硬件联调步骤
+## 🚀 怎么跑起来
 
-1. 使用 **Keil uVision 5**（已安装 `Keil::STM32F1xx_DFP` 器件支持包）打开 `MDK-ARM/PWM_FFT.uvprojx`。
-2. 编译生成固件并通过 **ST-Link / J-Link** 烧录至 `STM32F103C8T6` 核心板。
-3. **环回测试接线**：将 `PA0`（PWM 输出）同时连接至 `PA6`（输入捕获）与 `PA1`（ADC 采样输入），`PA9/PA10` 经 USB-TTL 连接上位机。
-4. 打开 **VOFA+**，选择 **FireWater** 引擎、波特率 `115200`，即可实时观测随占空比阶梯变化的奇偶次谐波频谱分布。
+1. 用 **Keil uVision 5** 打开 `MDK-ARM/PWM_FFT.uvprojx` 编译并烧录进 `STM32F103C8T6`。
+2. 拿杜邦线把板子上的 `PA0` 连到 `PA6` 和 `PA1`，再把串口 `PA9 / PA10` 通过 USB 转串口插到电脑。
+3. 电脑打开 **VOFA+**，协议选 `FireWater`、波特率选 `115200`，就能看到实时跳动的频谱波形。
